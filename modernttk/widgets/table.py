@@ -8,7 +8,7 @@ import tkinter.font as tkfont
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ..themes import SEMANTIC_ROLES, ThemePalette
-from ..utils import blend_colors, create_rounded_rect_image
+from ..utils import CanvasRoundedRect, blend_colors, create_rounded_rect_image
 from .base import ModernFrame, ThemedWidgetMixin
 
 
@@ -47,13 +47,23 @@ class ModernScrollbar(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._thumb_rect = CanvasRoundedRect(self, tag="sb_thumb")
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._last_cfg_size: tuple[int, int] = (0, 0)
+        self.bind("<Configure>", self._on_cfg)
+
+    def _on_cfg(self, e: tk.Event) -> None:
+        sz = (e.width, e.height)
+        if sz != self._last_cfg_size:
+            self._last_cfg_size = sz
+            self._schedule_redraw()
 
     def set(self, first: float | str, last: float | str) -> None:
         """Standard Tkinter scrollbar `set(first, last)` method."""
@@ -88,16 +98,22 @@ class ModernScrollbar(tk.Canvas, ThemedWidgetMixin):
         self._redraw()
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         # Auto-hide thumb when all content fits
         if self._last - self._first >= 0.999:
+            self._thumb_rect.hide()
+            self._last_draw_sig = None
             return
 
         w = max(4, self.winfo_width())
@@ -117,14 +133,11 @@ class ModernScrollbar(tk.Canvas, ThemedWidgetMixin):
             y1 = int((self._first / denom) * avail_h)
             pad = 2
             tw = max(4, w - pad * 2)
-            self._thumb_img = create_rounded_rect_image(
-                tw,
-                thumb_h,
-                tw // 2,
-                fill_hex=thumb_col,
-                bg_hex=parent_bg,
-            )
-            self.create_image(pad, y1, image=self._thumb_img, anchor="nw")
+            sig = ("v", w, h, y1, tw, thumb_h, thumb_col, parent_bg)
+            if sig == self._last_draw_sig:
+                return
+            self._last_draw_sig = sig
+            self._thumb_rect.draw(pad, y1, tw, thumb_h, tw // 2, fill_hex=thumb_col, bg_hex=parent_bg)
         else:
             thumb_w = max(24, int((self._last - self._first) * w))
             avail_w = w - thumb_w
@@ -132,14 +145,11 @@ class ModernScrollbar(tk.Canvas, ThemedWidgetMixin):
             x1 = int((self._first / denom) * avail_w)
             pad = 2
             th = max(4, h - pad * 2)
-            self._thumb_img = create_rounded_rect_image(
-                thumb_w,
-                th,
-                th // 2,
-                fill_hex=thumb_col,
-                bg_hex=parent_bg,
-            )
-            self.create_image(x1, pad, image=self._thumb_img, anchor="nw")
+            sig = ("h", w, h, x1, thumb_w, th, thumb_col, parent_bg)
+            if sig == self._last_draw_sig:
+                return
+            self._last_draw_sig = sig
+            self._thumb_rect.draw(x1, pad, thumb_w, th, th // 2, fill_hex=thumb_col, bg_hex=parent_bg)
 
 
 class ModernTreeview(tk.Canvas, ThemedWidgetMixin):
@@ -251,6 +261,8 @@ class ModernTreeview(tk.Canvas, ThemedWidgetMixin):
         self._scrollbar.pack(side="right", fill="y", padx=(4, 0))
 
         self._win_id = self.create_window(6, 6, window=self._inner, anchor="nw")
+        self._bg_rect = CanvasRoundedRect(self, tag="card_bg")
+        self._last_parent_bg: Optional[str] = None
 
         self.tree.bind("<Motion>", self._on_tree_motion)
         self.tree.bind("<Leave>", self._on_tree_leave)
@@ -368,8 +380,7 @@ class ModernTreeview(tk.Canvas, ThemedWidgetMixin):
         iw = max(40, e.width - 12)
         ih = max(40, e.height - 12)
         self.itemconfigure(self._win_id, width=iw, height=ih)
-        self._redraw()
-        self.after_idle(self._draw_header)
+        self._schedule_redraw()
 
     def _configure_tags(self) -> None:
         p = self.palette
@@ -426,16 +437,21 @@ class ModernTreeview(tk.Canvas, ThemedWidgetMixin):
             cur_x += col_w
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("card_bg")
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         surf = getattr(p, self._surface_role, p.surface)
 
-        self._bg_img = create_rounded_rect_image(
+        self._bg_rect.draw(
+            0,
+            0,
             w,
             h,
             p.radius_lg,
@@ -444,6 +460,5 @@ class ModernTreeview(tk.Canvas, ThemedWidgetMixin):
             border_width=1,
             bg_hex=parent_bg,
         )
-        self.create_image(0, 0, image=self._bg_img, anchor="nw", tags="card_bg")
-        self.tag_lower("card_bg")
+        self._bg_rect.lower()
         self._draw_header()

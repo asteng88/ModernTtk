@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import atexit
+from functools import lru_cache
 import math
 from pathlib import Path
 import pickle
@@ -90,6 +91,7 @@ def _blend_premul(
     acc[..., 3:4] = acc[..., 3:4] * inv + a
 
 
+@lru_cache(maxsize=64)
 def _load_ui_font(size_px: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     """Load a clean TrueType sans-serif UI font with tabular-digit friendly metrics."""
     candidates = (
@@ -546,7 +548,7 @@ class ModernActivityTimer(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
         self.bind("<Destroy>", self._on_destroy_cleanup, add="+")
 
         if autostart:
@@ -677,9 +679,11 @@ class ModernActivityTimer(tk.Canvas, ThemedWidgetMixin):
         self._anim_job = None
         if not self._running or not self.winfo_exists():
             return
-        self.step_frame()
+        if self.winfo_ismapped():
+            self.step_frame()
         try:
-            self._anim_job = self.after(self._interval_ms, self._tick)
+            delay = self._interval_ms if self.winfo_ismapped() else max(150, self._interval_ms * 4)
+            self._anim_job = self.after(delay, self._tick)
         except tk.TclError:
             self._anim_job = None
 
@@ -690,7 +694,9 @@ class ModernActivityTimer(tk.Canvas, ThemedWidgetMixin):
         if not self.winfo_exists():
             return
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
+        if getattr(self, "_last_parent_bg", None) != parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         frames, dark, prim = self._ensure_frames()
         dial = frames[self._frame_idx % len(frames)]
@@ -702,7 +708,12 @@ class ModernActivityTimer(tk.Canvas, ThemedWidgetMixin):
             primary_rgb=prim,
             pill_cache=self._pill_cache,
         )
-        self._photo = ImageTk.PhotoImage(badge_im, master=self.winfo_toplevel())
+        sz = badge_im.size
+        if self._photo is not None and getattr(self, "_photo_size", None) == sz:
+            self._photo.paste(badge_im)
+        else:
+            self._photo = ImageTk.PhotoImage(badge_im, master=self.winfo_toplevel())
+            self._photo_size = sz
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         cx, cy = w // 2, h // 2

@@ -17,6 +17,8 @@ class ThemedWidgetMixin:
     def _init_themed(self, bg_role: Optional[str] = None) -> None:
         self._custom_bg_role = bg_role
         self._theme_dirty = False
+        self._redraw_job: Optional[str] = None
+        self._redraw_deferred = False
         self._tm = ThemeManager.instance()
         self._tm.subscribe(self._dispatch_theme_changed)
         if isinstance(self, tk.Widget):
@@ -28,6 +30,33 @@ class ThemedWidgetMixin:
             self.bind("<Destroy>", self._on_destroy_themed, add="+")
             self.bind("<Map>", self._on_mapped_themed, add="+")
 
+    def _schedule_redraw(self) -> None:
+        """Coalesce rapid <Configure> or state changes into a single after_idle redraw.
+
+        Skips redraw work completely while the widget is unmapped/hidden and flushes
+        automatically when the widget becomes visible again via <Map>.
+        """
+        if not isinstance(self, tk.Widget):
+            return
+        if getattr(self, "_redraw_job", None) is not None:
+            return
+        try:
+            self._redraw_job = self.after_idle(self._flush_scheduled_redraw)
+        except tk.TclError:
+            self._redraw_job = None
+
+    def _flush_scheduled_redraw(self) -> None:
+        self._redraw_job = None
+        if not isinstance(self, tk.Widget) or not self.winfo_exists():
+            return
+        if not self.winfo_ismapped():
+            self._redraw_deferred = True
+            return
+        self._redraw_deferred = False
+        redraw = getattr(self, "_redraw", None)
+        if callable(redraw):
+            redraw()
+
     def _dispatch_theme_changed(self, palette: ThemePalette) -> None:
         if isinstance(self, tk.Widget) and not self.winfo_ismapped():
             self._theme_dirty = True
@@ -38,7 +67,13 @@ class ThemedWidgetMixin:
     def _on_mapped_themed(self, _event: tk.Event) -> None:
         if getattr(self, "_theme_dirty", False):
             self._theme_dirty = False
+            self._redraw_deferred = False
             self._on_theme_changed(self.palette)
+        elif getattr(self, "_redraw_deferred", False):
+            self._redraw_deferred = False
+            redraw = getattr(self, "_redraw", None)
+            if callable(redraw):
+                redraw()
 
     @property
     def palette(self) -> ThemePalette:
@@ -70,6 +105,15 @@ class ThemedWidgetMixin:
     def _on_destroy_themed(self, event: tk.Event) -> None:
         if event.widget is self:
             self._tm.unsubscribe(self._dispatch_theme_changed)
+            self._tm.unregister_animation(id(self))
+            for attr in ("_redraw_job", "_anim_job"):
+                job = getattr(self, attr, None)
+                if job is not None:
+                    try:
+                        self.after_cancel(job)
+                    except Exception:
+                        pass
+                    setattr(self, attr, None)
 
 
 class ModernFrame(tk.Frame, ThemedWidgetMixin):

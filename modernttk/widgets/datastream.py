@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import time
 import tkinter as tk
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageTk
@@ -69,6 +70,7 @@ def _mix_rgb(
     )
 
 
+@lru_cache(maxsize=64)
 def _load_stream_font(size_px: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
@@ -951,9 +953,11 @@ class ModernDataStream(tk.Canvas, ThemedWidgetMixin):
         self._anim_job = None
         if not self._running or not self.winfo_exists():
             return
-        self.step_frame()
+        if self.winfo_ismapped():
+            self.step_frame()
         try:
-            self._anim_job = self.after(self._interval_ms, self._tick)
+            delay = self._interval_ms if self.winfo_ismapped() else max(150, self._interval_ms * 4)
+            self._anim_job = self.after(delay, self._tick)
         except tk.TclError:
             self._anim_job = None
 
@@ -965,7 +969,9 @@ class ModernDataStream(tk.Canvas, ThemedWidgetMixin):
         if not self.winfo_exists():
             return
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
+        if getattr(self, "_last_parent_bg", None) != parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         frames, dark, prim = self._ensure_frames()
         frame = frames[self._frame_idx % len(frames)]
@@ -979,7 +985,12 @@ class ModernDataStream(tk.Canvas, ThemedWidgetMixin):
             show_pill=self._show_pill,
             pill_cache=self._pill_cache,
         )
-        self._photo = ImageTk.PhotoImage(badge_im, master=self.winfo_toplevel())
+        sz = badge_im.size
+        if self._photo is not None and getattr(self, "_photo_size", None) == sz:
+            self._photo.paste(badge_im)
+        else:
+            self._photo = ImageTk.PhotoImage(badge_im, master=self.winfo_toplevel())
+            self._photo_size = sz
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         cx, cy = w // 2, h // 2

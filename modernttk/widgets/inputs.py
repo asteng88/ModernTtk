@@ -8,7 +8,7 @@ from typing import Callable, List, Optional, Sequence
 
 from ..icons import AVAILABLE_ICONS, create_icon_image
 from ..themes import ThemePalette
-from ..utils import create_rounded_rect_image
+from ..utils import CanvasRoundedRect, create_rounded_rect_image, get_cached_font
 from .base import ThemedWidgetMixin
 
 
@@ -58,8 +58,10 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
         self._init_themed()
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size)
-        self._caption_font = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 2))
+        self._font = get_cached_font(p.font_family, p.font_size, root=master)
+        self._caption_font = get_cached_font(p.font_family, max(8, p.font_size - 2), root=master)
+        self._bg_rect = CanvasRoundedRect(self, tag="bg_img")
+        self._last_parent_bg: Optional[str] = None
 
         self._var = textvariable if textvariable is not None else tk.StringVar()
         self._entry = tk.Entry(
@@ -80,7 +82,8 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<Button-1>", self._on_canvas_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._last_cfg_size: tuple[int, int] = (0, 0)
+        self.bind("<Configure>", self._on_cfg)
 
         if not self._var.get() and self._placeholder:
             self._activate_placeholder()
@@ -89,6 +92,12 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
                 self._entry.configure(show=self._real_show)
 
         self._redraw()
+
+    def _on_cfg(self, e: tk.Event) -> None:
+        sz = (e.width, e.height)
+        if sz != self._last_cfg_size:
+            self._last_cfg_size = sz
+            self._schedule_redraw()
 
     @property
     def entry(self) -> tk.Entry:
@@ -170,10 +179,13 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("bg_img")
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
         self.delete("icon_item")
         self.delete("val_item")
 
@@ -191,7 +203,9 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
             bottom_col = accent if self._is_focused else p.border_strong
             border_w = 2 if self._is_focused else 1
 
-        self._bg_img = create_rounded_rect_image(
+        self._bg_rect.draw(
+            0,
+            0,
             w,
             box_h,
             r,
@@ -201,8 +215,7 @@ class ModernEntry(tk.Canvas, ThemedWidgetMixin):
             bg_hex=parent_bg,
             bottom_border_hex=bottom_col,
         )
-        self.create_image(0, 0, image=self._bg_img, anchor="nw", tags="bg_img")
-        self.tag_lower("bg_img")
+        self._bg_rect.lower()
 
         left_pad = 12
         right_pad = 12
@@ -406,8 +419,10 @@ class ModernCombobox(tk.Canvas, ThemedWidgetMixin):
         self._popup_imgs: List[tk.PhotoImage] = []
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size)
-        self._caption_font = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 2))
+        self._font = get_cached_font(p.font_family, p.font_size, root=master)
+        self._caption_font = get_cached_font(p.font_family, max(8, p.font_size - 2), root=master)
+        self._bg_rect = CanvasRoundedRect(self, tag="bg_img")
+        self._last_parent_bg: Optional[str] = None
 
         if width is None:
             px_width = 180

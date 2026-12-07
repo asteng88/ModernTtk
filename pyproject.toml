@@ -52,3 +52,6 @@ Changelog = "https://github.com/asteng88/ModernTtk/blob/main/CHANGELOG.md"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["modernttk*"]
+
+[tool.setuptools.package-data]
+modernttk = ["_icon_atlas.bin"]

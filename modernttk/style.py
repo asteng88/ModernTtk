@@ -23,6 +23,67 @@ class ThemeManager:
         self._current_theme: str = "fluent_dark"
         self._listeners: List[Callable[[ThemePalette], None]] = []
         self._style: Optional[ttk.Style] = None
+        self._motion_mode: str = "full"  # "full" | "snappy" | "none"
+        self._anim_callbacks: Dict[int, Callable[[], bool]] = {}
+        self._anim_tick_job: Optional[str] = None
+        self._anim_tick_root: Optional[tk.Misc] = None
+        self._anim_interval_ms: int = 16
+
+    @property
+    def motion_mode(self) -> str:
+        """Current animation mode: ``'full'``, ``'snappy'``, or ``'none'``."""
+        return self._motion_mode
+
+    def set_motion_mode(self, mode: str = "full") -> str:
+        """Configure global widget animation level (``'full'``, ``'snappy'``, or ``'none'``)."""
+        norm = str(mode).strip().lower()
+        if norm not in ("full", "snappy", "none"):
+            raise ValueError(f"Unknown motion_mode '{mode}'. Expected 'full', 'snappy', or 'none'.")
+        self._motion_mode = norm
+        self._anim_interval_ms = 24 if norm == "snappy" else 16
+        return self._motion_mode
+
+    def register_animation(self, key: int, step_fn: Callable[[], bool], widget: Optional[tk.Misc] = None) -> None:
+        """Register a step callback on the shared animation clock.
+
+        ``step_fn`` returns ``True`` to stay scheduled or ``False`` when finished.
+        """
+        self._anim_callbacks[key] = step_fn
+        if self._anim_tick_job is None:
+            root = widget.winfo_toplevel() if widget is not None else getattr(tk, "_default_root", None)
+            if root is not None:
+                self._anim_tick_root = root
+                try:
+                    self._anim_tick_job = root.after(self._anim_interval_ms, self._run_anim_tick)
+                except tk.TclError:
+                    self._anim_tick_job = None
+
+    def unregister_animation(self, key: int) -> None:
+        """Remove a widget's animation callback from the shared clock."""
+        self._anim_callbacks.pop(key, None)
+
+    def _run_anim_tick(self) -> None:
+        self._anim_tick_job = None
+        if not self._anim_callbacks:
+            return
+        done_keys: List[int] = []
+        for k, fn in list(self._anim_callbacks.items()):
+            try:
+                keep = fn()
+            except Exception:
+                keep = False
+            if not keep:
+                done_keys.append(k)
+        for k in done_keys:
+            self._anim_callbacks.pop(k, None)
+        if self._anim_callbacks:
+            root = self._anim_tick_root or getattr(tk, "_default_root", None)
+            if root is not None:
+                try:
+                    self._anim_tick_job = root.after(self._anim_interval_ms, self._run_anim_tick)
+                except tk.TclError:
+                    self._anim_callbacks.clear()
+                    self._anim_tick_job = None
 
     @classmethod
     def instance(cls) -> "ThemeManager":
@@ -433,6 +494,16 @@ def use_dark_theme(root: Optional[tk.Misc] = None) -> ThemePalette:
 def use_light_theme(root: Optional[tk.Misc] = None) -> ThemePalette:
     """Switch to Fluent Light theme."""
     return ThemeManager.instance().apply_theme("fluent_light", root=root)
+
+
+def set_motion_mode(mode: str = "full") -> str:
+    """Set global widget animation level: ``'full'``, ``'snappy'``, or ``'none'``."""
+    return ThemeManager.instance().set_motion_mode(mode)
+
+
+def get_motion_mode() -> str:
+    """Return the active global widget motion mode."""
+    return ThemeManager.instance().motion_mode
 
 
 def detect_system_theme() -> str:

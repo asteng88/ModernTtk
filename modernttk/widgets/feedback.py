@@ -7,7 +7,7 @@ import tkinter.font as tkfont
 from typing import Callable, Optional
 
 from ..themes import ThemePalette
-from ..utils import create_circle_image, create_rounded_rect_image
+from ..utils import CanvasRoundedRect, create_circle_image, get_cached_font
 from .base import ThemedWidgetMixin
 from .buttons import ModernButton
 
@@ -67,13 +67,25 @@ class ModernProgressBar(tk.Canvas, ThemedWidgetMixin):
             self.bind("<Destroy>", self._on_cleanup_var, add="+")
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 2), weight="bold")
+        self._font = get_cached_font(p.font_family, max(8, p.font_size - 2), weight="bold", root=master)
+        self._track_rect = CanvasRoundedRect(self, tag="pb_track")
+        self._bar_rect = CanvasRoundedRect(self, tag="pb_bar")
+        self._pct_id: Optional[int] = None
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._last_cfg_size: tuple[int, int] = (0, 0)
+        self.bind("<Configure>", self._on_cfg)
         if self._mode == "indeterminate":
             self.start()
         else:
             self._redraw()
+
+    def _on_cfg(self, e: tk.Event) -> None:
+        sz = (e.width, e.height)
+        if sz != self._last_cfg_size:
+            self._last_cfg_size = sz
+            self._schedule_redraw()
 
     def _on_var_changed(self, *_args) -> None:
         if self._variable is not None:
@@ -166,24 +178,51 @@ class ModernProgressBar(tk.Canvas, ThemedWidgetMixin):
     def _step_indeterminate(self, interval_ms: int) -> None:
         if not self.winfo_exists() or self._mode != "indeterminate":
             return
+        if not self.winfo_ismapped():
+            self._anim_job = self.after(max(120, interval_ms * 4), lambda: self._step_indeterminate(interval_ms))
+            return
         self._ind_pos = (self._ind_pos + 0.025) % 1.0
         self._redraw()
         self._anim_job = self.after(interval_ms, lambda: self._step_indeterminate(interval_ms))
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         r = h // 2
+        accent = p.role_color(self._role)
 
-        self._track_img = create_rounded_rect_image(
+        ratio = max(0.0, min(1.0, self._value / self._maximum))
+        bar_w = int(round(w * ratio))
+        sig = (
+            w,
+            h,
+            parent_bg,
+            p.surface_alt,
+            p.border,
+            accent,
+            self._mode,
+            round(self._ind_pos, 3) if self._mode == "indeterminate" else bar_w,
+            self._show_percent,
+        )
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
+        self._track_rect.draw(
+            0,
+            0,
             w,
             h,
             r,
@@ -192,42 +231,52 @@ class ModernProgressBar(tk.Canvas, ThemedWidgetMixin):
             border_width=1,
             bg_hex=parent_bg,
         )
-        self.create_image(0, 0, image=self._track_img, anchor="nw")
-
-        accent = p.role_color(self._role)
 
         if self._mode == "indeterminate":
-            bar_w = max(24, int(w * 0.32))
-            travel = w + bar_w
-            x1 = int(self._ind_pos * travel) - bar_w
+            bar_w_ind = max(24, int(w * 0.32))
+            travel = w + bar_w_ind
+            x1 = int(self._ind_pos * travel) - bar_w_ind
             clip_x1 = max(0, x1)
-            clip_x2 = min(w, x1 + bar_w)
+            clip_x2 = min(w, x1 + bar_w_ind)
             vis_w = clip_x2 - clip_x1
             if vis_w > 4:
-                self._bar_img = create_rounded_rect_image(
+                self._bar_rect.draw(
+                    clip_x1,
+                    0,
                     vis_w,
                     h,
                     r,
                     fill_hex=accent,
                     bg_hex=p.surface_alt,
                 )
-                self.create_image(clip_x1, 0, image=self._bar_img, anchor="nw")
+            else:
+                self._bar_rect.hide()
+            if self._pct_id is not None:
+                self.itemconfigure(self._pct_id, state="hidden")
         else:
-            ratio = max(0.0, min(1.0, self._value / self._maximum))
-            bar_w = int(round(w * ratio))
             if bar_w > 2:
-                self._bar_img = create_rounded_rect_image(
+                self._bar_rect.draw(
+                    0,
+                    0,
                     max(h, bar_w),
                     h,
                     r,
                     fill_hex=accent,
                     bg_hex=p.surface_alt,
                 )
-                self.create_image(0, 0, image=self._bar_img, anchor="nw")
+            else:
+                self._bar_rect.hide()
             if self._show_percent:
                 pct_str = f"{int(round(ratio * 100))}%"
                 fg = p.role_text(self._role) if ratio > 0.52 else p.fg
-                self.create_text(w // 2, h // 2, text=pct_str, fill=fg, font=self._font)
+                if self._pct_id is None:
+                    self._pct_id = self.create_text(w // 2, h // 2, text=pct_str, fill=fg, font=self._font, tags="pb_txt")
+                else:
+                    self.coords(self._pct_id, w // 2, h // 2)
+                    self.itemconfigure(self._pct_id, text=pct_str, fill=fg, state="normal")
+                self.tag_raise(self._pct_id)
+            elif self._pct_id is not None:
+                self.itemconfigure(self._pct_id, state="hidden")
 
 
 class ModernSlider(tk.Canvas, ThemedWidgetMixin):
@@ -268,23 +317,39 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
         self._init_themed()
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 1), weight="bold")
+        self._font = get_cached_font(p.font_family, max(8, p.font_size - 1), weight="bold", root=master)
+        self._track_rect = CanvasRoundedRect(self, tag="sl_track")
+        self._active_rect = CanvasRoundedRect(self, tag="sl_active")
+        self._thumb_outer_id = self.create_image(0, 0, anchor="nw", tags="sl_thumb")
+        self._thumb_inner_id = self.create_image(0, 0, anchor="nw", tags="sl_thumb")
+        self._val_text_id: Optional[int] = None
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
         self.bind("<Enter>", lambda e: self._set_state(hovered=True))
         self.bind("<Leave>", lambda e: self._set_state(hovered=False))
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._last_cfg_size: tuple[int, int] = (0, 0)
+        self.bind("<Configure>", self._on_cfg)
 
         self._redraw()
+
+    def _on_cfg(self, e: tk.Event) -> None:
+        sz = (e.width, e.height)
+        if sz != self._last_cfg_size:
+            self._last_cfg_size = sz
+            self._schedule_redraw()
 
     def get(self) -> float:
         return self._value
 
     def set(self, value: float, notify: bool = False) -> None:
-        self._value = max(self._from, min(self._to, value))
-        self._redraw()
+        new_val = max(self._from, min(self._to, value))
+        if new_val != self._value:
+            self._value = new_val
+            self._redraw()
         if notify and self._command is not None:
             self._command(self._value)
 
@@ -315,14 +380,14 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
         self._redraw()
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         cy = h // 2
@@ -332,7 +397,35 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
         usable = max(16, w - pad_left - pad_right)
         track_h = 6
 
-        self._track_img = create_rounded_rect_image(
+        ratio = (self._value - self._from) / (self._to - self._from)
+        active_w = int(round(usable * ratio))
+        accent = p.role_hover(self._role) if (self._is_hovered or self._is_dragging) else p.role_color(self._role)
+        val_str = str(int(round(self._value))) if self._show_value else ""
+
+        sig = (
+            w,
+            h,
+            parent_bg,
+            p.surface_alt,
+            p.surface,
+            p.border,
+            accent,
+            active_w,
+            self._is_hovered,
+            self._is_dragging,
+            val_str,
+        )
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
+        self._track_rect.draw(
+            pad_left,
+            cy - track_h // 2,
             usable,
             track_h,
             track_h // 2,
@@ -341,21 +434,19 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
             border_width=1,
             bg_hex=parent_bg,
         )
-        self.create_image(pad_left, cy - track_h // 2, image=self._track_img, anchor="nw")
-
-        ratio = (self._value - self._from) / (self._to - self._from)
-        active_w = int(round(usable * ratio))
-        accent = p.role_hover(self._role) if (self._is_hovered or self._is_dragging) else p.role_color(self._role)
 
         if active_w > 2:
-            self._active_img = create_rounded_rect_image(
+            self._active_rect.draw(
+                pad_left,
+                cy - track_h // 2,
                 max(track_h, active_w),
                 track_h,
                 track_h // 2,
                 fill_hex=accent,
                 bg_hex=parent_bg,
             )
-            self.create_image(pad_left, cy - track_h // 2, image=self._active_img, anchor="nw")
+        else:
+            self._active_rect.hide()
 
         # Thumb (Fluent style outer accent ring + inner center circle)
         thumb_d = 20 if (self._is_hovered or self._is_dragging) else 18
@@ -367,7 +458,8 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
             fill_hex=accent,
             bg_hex=parent_bg,
         )
-        self.create_image(tx, ty, image=self._thumb_outer, anchor="nw")
+        self.coords(self._thumb_outer_id, tx, ty)
+        self.itemconfigure(self._thumb_outer_id, image=self._thumb_outer)
 
         inner_d = 8 if self._is_dragging else 10
         ipad = (thumb_d - inner_d) // 2
@@ -376,11 +468,19 @@ class ModernSlider(tk.Canvas, ThemedWidgetMixin):
             fill_hex=p.surface,
             bg_hex=accent,
         )
-        self.create_image(tx + ipad, ty + ipad, image=self._thumb_inner, anchor="nw")
+        self.coords(self._thumb_inner_id, tx + ipad, ty + ipad)
+        self.itemconfigure(self._thumb_inner_id, image=self._thumb_inner)
+        self.tag_raise(self._thumb_outer_id)
+        self.tag_raise(self._thumb_inner_id)
 
         if self._show_value:
-            val_str = str(int(round(self._value)))
-            self.create_text(w - 6, cy, text=val_str, fill=p.fg_muted, font=self._font, anchor="e")
+            if self._val_text_id is None:
+                self._val_text_id = self.create_text(w - 6, cy, text=val_str, fill=p.fg_muted, font=self._font, anchor="e", tags="sl_txt")
+            else:
+                self.coords(self._val_text_id, w - 6, cy)
+                self.itemconfigure(self._val_text_id, text=val_str, fill=p.fg_muted, state="normal")
+        elif self._val_text_id is not None:
+            self.itemconfigure(self._val_text_id, state="hidden")
 
 
 class ModernToast:

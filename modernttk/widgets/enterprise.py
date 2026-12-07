@@ -212,16 +212,59 @@ class ModernScrollableFrame(ModernFrame):
         self._canvas.pack(side="left", fill="both", expand=True)
         self._scrollbar.pack(side="right", fill="y", padx=(4, 0))
 
+        self._last_canvas_w: int = -1
+        self._pending_canvas_w: int = -1
+        self._width_job: Optional[str] = None
+        self._scroll_job: Optional[str] = None
+
         self.body.bind("<Configure>", self._on_body_configure)
         self._canvas.bind("<Configure>", self._on_canvas_configure)
         self._canvas.bind("<Enter>", self._bind_wheel)
         self._canvas.bind("<Leave>", self._unbind_wheel)
 
     def _on_body_configure(self, _e: tk.Event) -> None:
-        self._canvas.configure(scrollregion=self._canvas.bbox("all"))
+        if self._scroll_job is not None:
+            return
+        try:
+            self._scroll_job = self.after_idle(self._flush_scrollregion)
+        except tk.TclError:
+            self._scroll_job = None
+
+    def _flush_scrollregion(self) -> None:
+        self._scroll_job = None
+        if self._canvas.winfo_exists():
+            bbox = self._canvas.bbox("all")
+            if bbox:
+                self._canvas.configure(scrollregion=bbox)
 
     def _on_canvas_configure(self, e: tk.Event) -> None:
-        self._canvas.itemconfigure(self._win_id, width=e.width)
+        if e.width == self._pending_canvas_w:
+            return
+        self._pending_canvas_w = e.width
+        # First layout applies immediately so initial paint has zero flash;
+        # subsequent drag-resizes debounce inner HWND reflow so Windows drag stays 60fps.
+        if self._last_canvas_w <= 0:
+            self._last_canvas_w = e.width
+            self._canvas.itemconfigure(self._win_id, width=e.width)
+            return
+        if self._width_job is not None:
+            try:
+                self.after_cancel(self._width_job)
+            except tk.TclError:
+                pass
+        try:
+            self._width_job = self.after(40, self._flush_canvas_width)
+        except tk.TclError:
+            self._width_job = None
+
+    def _flush_canvas_width(self) -> None:
+        self._width_job = None
+        if not self._canvas.winfo_exists():
+            return
+        w = self._pending_canvas_w
+        if w > 0 and w != self._last_canvas_w:
+            self._last_canvas_w = w
+            self._canvas.itemconfigure(self._win_id, width=w)
 
     def _bind_wheel(self, _e: tk.Event) -> None:
         self.bind_all("<MouseWheel>", self._on_mousewheel)

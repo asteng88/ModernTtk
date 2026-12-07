@@ -85,7 +85,7 @@ class ModernSidebar(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
 
     def add_section(self, label: str) -> None:
         """Add an uppercase section divider header to the sidebar."""
@@ -580,8 +580,26 @@ class ModernContextMenu:
             for it in render_items
         )
         total_h = content_h + outer_inset * 2
-        max_lbl_w = max((font_item.measure(it.label) for it in render_items if it.label), default=120)
-        w = max(self._width, max_lbl_w + 68)
+        has_left_slot_any = any(
+            x.kind in ("radiobutton", "checkbutton") or x.icon for x in render_items
+        )
+        left_text_x = 34 if has_left_slot_any else 12
+        right_pad = 12
+        acc_gap = 28
+
+        req_w = self._width
+        for it in render_items:
+            if it.kind == "separator":
+                continue
+            if it.kind == "header":
+                hw = font_hdr.measure(it.label.upper()) if it.label else 0
+                req_w = max(req_w, 12 + hw + right_pad + outer_inset * 2)
+                continue
+            lw = font_item.measure(it.label) if it.label else 0
+            aw = font_acc.measure(it.accelerator) if it.accelerator else 0
+            row_w = left_text_x + lw + (acc_gap + aw if aw > 0 else 8) + right_pad + outer_inset * 2
+            req_w = max(req_w, row_w)
+        w = int(req_w)
 
         pop = tk.Toplevel(self._master)
         pop.wm_overrideredirect(True)
@@ -747,7 +765,7 @@ class ModernContextMenu:
                 canvas.create_text(text_x, mid_y, text=it.label, fill=fg_col, font=font_item, anchor="w")
 
                 if it.accelerator:
-                    canvas.create_text(inner_w - 10, mid_y, text=it.accelerator, fill=p.fg_subtle, font=font_acc, anchor="e")
+                    canvas.create_text(inner_w - 12, mid_y, text=it.accelerator, fill=p.fg_subtle, font=font_acc, anchor="e")
 
                 row_bounds.append((cy, cy + item_h, idx, it))
                 cy += item_h
@@ -897,7 +915,7 @@ class ModernMenuButton(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
         self._redraw()
 
     def _set_hover(self, hov: bool) -> None:

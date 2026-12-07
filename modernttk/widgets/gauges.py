@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 import tkinter as tk
 import tkinter.font as tkfont
+from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
@@ -23,6 +24,7 @@ from ..utils import blend_colors, contrast_text_color, hex_to_rgb
 from .base import ThemedWidgetMixin
 
 
+@lru_cache(maxsize=64)
 def _load_gauge_font(size_px: int, *, bold: bool = True) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = (
         ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
@@ -35,6 +37,16 @@ def _load_gauge_font(size_px: int, *, bold: bool = True) -> ImageFont.FreeTypeFo
         except Exception:
             continue
     return ImageFont.load_default()
+
+
+@lru_cache(maxsize=32)
+def _cached_circle_mask(size: int, inner_r_x10: int) -> Image.Image:
+    mask = Image.new("L", (size, size), 0)
+    mdraw = ImageDraw.Draw(mask)
+    c = size / 2.0
+    ir = inner_r_x10 / 10.0
+    mdraw.ellipse([c - ir, c - ir, c + ir, c + ir], fill=255)
+    return mask
 
 
 def _format_gauge_value(
@@ -104,7 +116,7 @@ class _AnimatedGaugeBase(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", lambda _e: self._schedule_redraw())
         self.bind("<Destroy>", self._on_destroy_anim, add="+")
 
     def _on_destroy_anim(self, e: tk.Event) -> None:
@@ -552,9 +564,13 @@ class ModernSpeedometer(_AnimatedGaugeBase):
                 fill=(*hex_to_rgb(p.fg_muted), 235),
             )
 
-        resample = getattr(Image, "Resampling", Image).LANCZOS
+        resample = getattr(Image, "Resampling", Image).BILINEAR
         out = img.resize((s_px, s_px), resample=resample)
-        self._photo = ImageTk.PhotoImage(out, master=self.winfo_toplevel())
+        if self._photo is not None and getattr(self, "_photo_size", None) == (s_px, s_px):
+            self._photo.paste(out)
+        else:
+            self._photo = ImageTk.PhotoImage(out, master=self.winfo_toplevel())
+            self._photo_size = (s_px, s_px)
         existing = self.find_withtag("gauge_img")
         if existing:
             self.coords(existing[0], w // 2, h // 2)
@@ -969,7 +985,9 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
             return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
+        if getattr(self, "_last_parent_bg", None) != parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         w = max(self._size, self.winfo_width())
         h = max(self._size, self.winfo_height())
@@ -979,16 +997,15 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
         cx = S / 2.0
         cy = S / 2.0
 
-        bg_rgba = (*hex_to_rgb(parent_bg), 255)
-        img = Image.new("RGBA", (S, S), bg_rgba)
+        img = Image.new("RGB", (S, S), hex_to_rgb(parent_bg))
 
         outer_r = S * 0.45
         inner_r = outer_r - 5.5 * scale
         accent_hex = p.role_color(self._active_role())
         back_wave_hex = blend_colors(accent_hex, p.surface_alt, 0.42)
 
-        # Render liquid waves onto an internal RGBA layer and clip to inner circle
-        liquid = Image.new("RGBA", (S, S), (*hex_to_rgb(p.surface_alt), 255))
+        # Render liquid waves onto an internal RGB layer and clip to inner circle
+        liquid = Image.new("RGB", (S, S), hex_to_rgb(p.surface_alt))
         ldraw = ImageDraw.Draw(liquid)
 
         r_val = self.ratio
@@ -1009,7 +1026,7 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
             wy = level_y + amp * 0.85 * math.sin(u * 2.0 * math.pi * 1.4 - self._wave_phase * 0.85 + 1.3)
             pts_back.append((x, wy))
         pts_back.append((x_end, S))
-        ldraw.polygon(pts_back, fill=(*hex_to_rgb(back_wave_hex), 220))
+        ldraw.polygon(pts_back, fill=hex_to_rgb(back_wave_hex))
 
         # Front wave (primary accent)
         pts_front: List[Tuple[float, float]] = [(x_start, S)]
@@ -1018,28 +1035,27 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
             wy = level_y + amp * math.sin(u * 2.0 * math.pi * 1.6 + self._wave_phase)
             pts_front.append((x, wy))
         pts_front.append((x_end, S))
-        ldraw.polygon(pts_front, fill=(*hex_to_rgb(accent_hex), 245))
+        ldraw.polygon(pts_front, fill=hex_to_rgb(accent_hex))
 
-        # Circular mask for inner tank
-        mask = Image.new("L", (S, S), 0)
-        mdraw = ImageDraw.Draw(mask)
-        mdraw.ellipse([cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r], fill=255)
+        # Cached circular mask for inner tank
+        mask = _cached_circle_mask(S, int(round(inner_r * 10)))
         img.paste(liquid, (0, 0), mask)
 
         draw = ImageDraw.Draw(img)
         # Outer glowing bezel ring
         draw.ellipse(
             [cx - outer_r, cy - outer_r, cx + outer_r, cy + outer_r],
-            outline=(*hex_to_rgb(accent_hex), 230),
+            outline=hex_to_rgb(accent_hex),
             width=max(2, int(2.6 * scale)),
         )
         # Subtle glass top-left specular highlight arc
         hi_r = inner_r - 4 * scale
+        spec_hex = blend_colors(p.surface_alt, "#ffffff", 0.45 if p.mode == "dark" else 0.7)
         draw.arc(
             [cx - hi_r, cy - hi_r, cx + hi_r, cy + hi_r],
             start=205,
             end=260,
-            fill=(255, 255, 255, 110 if p.mode == "dark" else 160),
+            fill=hex_to_rgb(spec_hex),
             width=max(2, int(2.2 * scale)),
         )
 
@@ -1056,7 +1072,7 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
             (cx - vw / 2.0 - vb[0], cy + y_off - vh / 2.0 - vb[1]),
             val_str,
             font=val_font,
-            fill=(*hex_to_rgb(val_color_hex), 255),
+            fill=hex_to_rgb(val_color_hex),
         )
         if self._subtext:
             sub_font = _load_gauge_font(max(9, int(S * 0.072)), bold=True)
@@ -1066,12 +1082,16 @@ class ModernLiquidGauge(_AnimatedGaugeBase):
                 (cx - sw / 2.0 - sb[0], cy + vh / 2.0 + 1 * scale - sb[1]),
                 self._subtext,
                 font=sub_font,
-                fill=(*hex_to_rgb(sub_color_hex), 235),
+                fill=hex_to_rgb(sub_color_hex),
             )
 
-        resample = getattr(Image, "Resampling", Image).LANCZOS
+        resample = getattr(Image, "Resampling", Image).BILINEAR
         out = img.resize((s_px, s_px), resample=resample)
-        self._photo = ImageTk.PhotoImage(out, master=self.winfo_toplevel())
+        if self._photo is not None and getattr(self, "_photo_size", None) == (s_px, s_px):
+            self._photo.paste(out)
+        else:
+            self._photo = ImageTk.PhotoImage(out, master=self.winfo_toplevel())
+            self._photo_size = (s_px, s_px)
         existing = self.find_withtag("gauge_img")
         if existing:
             self.coords(existing[0], w // 2, h // 2)
@@ -1131,7 +1151,7 @@ class ModernMultiRingGauge(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
-        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Configure>", lambda _e: self._schedule_redraw())
         self.bind("<Destroy>", self._on_destroy_anim, add="+")
         self._redraw()
 

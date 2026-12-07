@@ -12,6 +12,7 @@ from ..utils import (
     create_checkbox_image,
     create_circle_image,
     create_rounded_rect_image,
+    get_cached_font,
 )
 from .base import ThemedWidgetMixin
 
@@ -51,7 +52,10 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
         self._anim_job: Optional[str] = None
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size)
+        self._font = get_cached_font(p.font_family, p.font_size, root=master)
+        self._target_progress = self._progress
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
         text_w = (self._font.measure(text) + 12) if text else 0
         total_w = self._track_w + text_w + 4
         total_h = max(28, self._track_h + 6)
@@ -67,6 +71,9 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._track_id = self.create_image(0, 0, anchor="nw")
+        self._thumb_id = self.create_image(0, 0, anchor="nw")
+        self._text_id: Optional[int] = None
 
         self._trace_id = self._variable.trace_add("write", self._on_var_changed)
         self.bind("<Destroy>", self._on_cleanup, add="+")
@@ -74,7 +81,7 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
-        self.bind("<Key-space>", lambda e: self.toggle())
+        self.bind("<Key-space>", lambda _e=None: self.toggle())
 
         self._redraw()
 
@@ -133,22 +140,26 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
         self._animate_to(target)
 
     def _animate_to(self, target: float) -> None:
-        if self._anim_job is not None:
-            try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
-                pass
-            self._anim_job = None
-
-        diff = target - self._progress
-        if abs(diff) <= 0.14:
+        self._target_progress = target
+        if self._tm.motion_mode == "none":
+            self._tm.unregister_animation(id(self))
             self._progress = target
             self._redraw()
             return
+        self._tm.register_animation(id(self), self._step_anim, widget=self)
 
-        self._progress += diff * 0.42
+    def _step_anim(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        diff = self._target_progress - self._progress
+        step_mag = 0.5 if self._tm.motion_mode == "snappy" else 0.25
+        if abs(diff) <= step_mag + 0.01:
+            self._progress = self._target_progress
+            self._redraw()
+            return False
+        self._progress = round(max(0.0, min(1.0, self._progress + (step_mag if diff > 0 else -step_mag))), 2)
         self._redraw()
-        self._anim_job = self.after(14, lambda: self._animate_to(target))
+        return True
 
     def _on_enter(self, _e: tk.Event) -> None:
         if self._state != "disabled":
@@ -182,21 +193,31 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
                 pass
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         h = max(self.winfo_height(), int(self["height"]))
+        prog = round(self._progress * 4.0) / 4.0
+        sig = (h, parent_bg, p.name, self._role, self._state, self._is_hovered, self._is_pressed, prog, self._text)
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
         ty = (h - self._track_h) // 2
 
         role_col = p.role_hover(self._role) if self._is_hovered else p.role_color(self._role)
         off_fill = p.surface_hover if self._is_hovered else p.surface_alt
-        track_fill = blend_colors(off_fill, role_col, self._progress)
-        track_border = blend_colors(p.border_strong, role_col, self._progress)
+        track_fill = blend_colors(off_fill, role_col, prog)
+        track_border = blend_colors(p.border_strong, role_col, prog)
 
         self._track_img = create_rounded_rect_image(
             self._track_w,
@@ -207,36 +228,44 @@ class ModernSwitch(tk.Canvas, ThemedWidgetMixin):
             border_width=1,
             bg_hex=parent_bg,
         )
-        self.create_image(2, ty, image=self._track_img, anchor="nw")
+        self.coords(self._track_id, 2, ty)
+        self.itemconfigure(self._track_id, image=self._track_img)
 
-        # Thumb geometry (expands slightly when pressed or hovered like Windows 11 Fluent)
         thumb_d = 16 if (self._is_hovered or self._is_pressed) else 14
         pad = (self._track_h - thumb_d) // 2
         min_x = 2 + pad
         max_x = 2 + self._track_w - thumb_d - pad
-        tx = int(round(min_x + (max_x - min_x) * self._progress))
+        tx = int(round(min_x + (max_x - min_x) * prog))
         thumb_y = ty + pad
 
         off_thumb = p.fg_muted if p.mode == "light" else p.fg
         on_thumb = p.role_text(self._role)
-        thumb_color = blend_colors(off_thumb, on_thumb, self._progress)
+        thumb_color = blend_colors(off_thumb, on_thumb, prog)
 
         self._thumb_img = create_circle_image(
             thumb_d,
             fill_hex=thumb_color,
             bg_hex=track_fill,
         )
-        self.create_image(tx, thumb_y, image=self._thumb_img, anchor="nw")
+        self.coords(self._thumb_id, tx, thumb_y)
+        self.itemconfigure(self._thumb_id, image=self._thumb_img)
 
         if self._text:
-            self.create_text(
-                self._track_w + 12,
-                h // 2,
-                text=self._text,
-                fill=p.fg_subtle if self._state == "disabled" else p.fg,
-                font=self._font,
-                anchor="w",
-            )
+            fg = p.fg_subtle if self._state == "disabled" else p.fg
+            if self._text_id is None:
+                self._text_id = self.create_text(
+                    self._track_w + 12,
+                    h // 2,
+                    text=self._text,
+                    fill=fg,
+                    font=self._font,
+                    anchor="w",
+                )
+            else:
+                self.coords(self._text_id, self._track_w + 12, h // 2)
+                self.itemconfigure(self._text_id, text=self._text, fill=fg, state="normal")
+        elif self._text_id is not None:
+            self.itemconfigure(self._text_id, state="hidden")
 
 
 class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
@@ -266,7 +295,10 @@ class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
         self._anim_job: Optional[str] = None
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size)
+        self._font = get_cached_font(p.font_family, p.font_size, root=master)
+        self._target_progress = self._progress
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
         text_w = (self._font.measure(text) + 10) if text else 0
         total_w = self._box_size + text_w + 6
         total_h = 28
@@ -282,13 +314,15 @@ class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._box_id = self.create_image(0, 0, anchor="nw")
+        self._text_id: Optional[int] = None
 
         self._trace_id = self._variable.trace_add("write", self._on_var_changed)
         self.bind("<Destroy>", self._on_cleanup, add="+")
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Key-space>", lambda e: self.toggle())
+        self.bind("<Key-space>", lambda _e=None: self.toggle())
 
         self._redraw()
 
@@ -356,22 +390,26 @@ class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
         self._animate_to(target)
 
     def _animate_to(self, target: float) -> None:
-        if self._anim_job is not None:
-            try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
-                pass
-            self._anim_job = None
-
-        diff = target - self._progress
-        if abs(diff) <= 0.22:
+        self._target_progress = target
+        if self._tm.motion_mode == "none":
+            self._tm.unregister_animation(id(self))
             self._progress = target
             self._redraw()
             return
+        self._tm.register_animation(id(self), self._step_anim, widget=self)
 
-        self._progress += 0.25 if diff > 0 else -0.25
+    def _step_anim(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        diff = self._target_progress - self._progress
+        step_mag = 0.5 if self._tm.motion_mode == "snappy" else 0.25
+        if abs(diff) <= step_mag + 0.01:
+            self._progress = self._target_progress
+            self._redraw()
+            return False
+        self._progress = round(max(0.0, min(1.0, self._progress + (step_mag if diff > 0 else -step_mag))), 2)
         self._redraw()
-        self._anim_job = self.after(14, lambda: self._animate_to(target))
+        return True
 
     def _on_enter(self, _e: tk.Event) -> None:
         if self._state != "disabled":
@@ -395,23 +433,33 @@ class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
                 pass
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         h = max(self.winfo_height(), int(self["height"]))
+        prog = round(self._progress * 4.0) / 4.0
+        sig = (h, parent_bg, p.name, self._role, self._state, self._is_hovered, self._indeterminate, prog, self._text)
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
         by = (h - self._box_size) // 2
 
         role_col = p.role_hover(self._role) if self._is_hovered else p.role_color(self._role)
         off_fill = p.surface_hover if self._is_hovered else p.input_bg
         off_border = p.border_strong if self._is_hovered else p.input_border
 
-        fill_hex = blend_colors(off_fill, role_col, self._progress)
-        border_hex = blend_colors(off_border, role_col, self._progress)
+        fill_hex = blend_colors(off_fill, role_col, prog)
+        border_hex = blend_colors(off_border, role_col, prog)
         check_hex = p.role_text(self._role)
 
         self._box_img = create_checkbox_image(
@@ -421,21 +469,29 @@ class ModernCheckbox(tk.Canvas, ThemedWidgetMixin):
             border_hex=border_hex,
             border_width=1,
             check_hex=check_hex,
-            check_progress=self._progress,
+            check_progress=prog,
             indeterminate=self._indeterminate,
             bg_hex=parent_bg,
         )
-        self.create_image(2, by, image=self._box_img, anchor="nw")
+        self.coords(self._box_id, 2, by)
+        self.itemconfigure(self._box_id, image=self._box_img)
 
         if self._text:
-            self.create_text(
-                self._box_size + 10,
-                h // 2,
-                text=self._text,
-                fill=p.fg_subtle if self._state == "disabled" else p.fg,
-                font=self._font,
-                anchor="w",
-            )
+            fg = p.fg_subtle if self._state == "disabled" else p.fg
+            if self._text_id is None:
+                self._text_id = self.create_text(
+                    self._box_size + 10,
+                    h // 2,
+                    text=self._text,
+                    fill=fg,
+                    font=self._font,
+                    anchor="w",
+                )
+            else:
+                self.coords(self._text_id, self._box_size + 10, h // 2)
+                self.itemconfigure(self._text_id, text=self._text, fill=fg, state="normal")
+        elif self._text_id is not None:
+            self.itemconfigure(self._text_id, state="hidden")
 
 
 class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
@@ -463,7 +519,9 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
         self._is_hovered = False
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size)
+        self._font = get_cached_font(p.font_family, p.font_size, root=master)
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
         text_w = (self._font.measure(text) + 10) if text else 0
         total_w = self._size + text_w + 6
         total_h = 28
@@ -479,13 +537,16 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._outer_id = self.create_image(0, 0, anchor="nw")
+        self._inner_id = self.create_image(0, 0, anchor="nw")
+        self._text_id: Optional[int] = None
 
         self._trace_id = self._variable.trace_add("write", lambda *_: self._redraw())
         self.bind("<Destroy>", self._on_cleanup, add="+")
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Key-space>", lambda e: self.select())
+        self.bind("<Key-space>", lambda _e=None: self.select())
 
         self._redraw()
 
@@ -560,17 +621,26 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
                 pass
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         h = max(self.winfo_height(), int(self["height"]))
-        ry = (h - self._size) // 2
         selected = self.is_selected()
+        sig = (h, parent_bg, p.name, self._role, self._state, self._is_hovered, selected, self._text)
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
+        ry = (h - self._size) // 2
         role_col = p.role_hover(self._role) if self._is_hovered else p.role_color(self._role)
 
         if selected:
@@ -581,7 +651,8 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
                 border_width=1,
                 bg_hex=parent_bg,
             )
-            self.create_image(2, ry, image=self._outer_img, anchor="nw")
+            self.coords(self._outer_id, 2, ry)
+            self.itemconfigure(self._outer_id, image=self._outer_img)
             dot_d = 8 if not self._is_hovered else 10
             pad = (self._size - dot_d) // 2
             self._inner_img = create_circle_image(
@@ -589,7 +660,8 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
                 fill_hex=p.role_text(self._role),
                 bg_hex=role_col,
             )
-            self.create_image(2 + pad, ry + pad, image=self._inner_img, anchor="nw")
+            self.coords(self._inner_id, 2 + pad, ry + pad)
+            self.itemconfigure(self._inner_id, image=self._inner_img, state="normal")
         else:
             fill_hex = p.surface_hover if self._is_hovered else p.input_bg
             border_hex = p.border_strong if self._is_hovered else p.input_border
@@ -600,14 +672,23 @@ class ModernRadioButton(tk.Canvas, ThemedWidgetMixin):
                 border_width=1,
                 bg_hex=parent_bg,
             )
-            self.create_image(2, ry, image=self._outer_img, anchor="nw")
+            self.coords(self._outer_id, 2, ry)
+            self.itemconfigure(self._outer_id, image=self._outer_img)
+            self.itemconfigure(self._inner_id, state="hidden")
 
         if self._text:
-            self.create_text(
-                self._size + 10,
-                h // 2,
-                text=self._text,
-                fill=p.fg_subtle if self._state == "disabled" else p.fg,
-                font=self._font,
-                anchor="w",
-            )
+            fg = p.fg_subtle if self._state == "disabled" else p.fg
+            if self._text_id is None:
+                self._text_id = self.create_text(
+                    self._size + 10,
+                    h // 2,
+                    text=self._text,
+                    fill=fg,
+                    font=self._font,
+                    anchor="w",
+                )
+            else:
+                self.coords(self._text_id, self._size + 10, h // 2)
+                self.itemconfigure(self._text_id, text=self._text, fill=fg, state="normal")
+        elif self._text_id is not None:
+            self.itemconfigure(self._text_id, state="hidden")

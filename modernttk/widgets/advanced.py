@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import tkinter as tk
 import tkinter.font as tkfont
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -18,11 +19,12 @@ from PIL import Image, ImageDraw, ImageTk
 
 from ..icons import AVAILABLE_ICONS, create_icon_image
 from ..themes import ThemePalette
-from ..utils import create_rounded_rect_image, hex_to_rgb
+from ..utils import _get_active_tk, _is_photo_valid, create_rounded_rect_image, hex_to_rgb
 from .base import ModernFrame, ModernLabel, ThemedWidgetMixin
 from .table import ModernScrollbar
 
-_METER_CACHE: Dict[Tuple, ImageTk.PhotoImage] = {}
+_METER_CACHE_MAX = 256
+_METER_CACHE: OrderedDict[Tuple, ImageTk.PhotoImage] = OrderedDict()
 
 
 @lru_cache(maxsize=256)
@@ -92,12 +94,21 @@ def _get_meter_photo(
     fill_hex: str,
     bg_hex: str,
 ) -> ImageTk.PhotoImage:
+    _tk_obj, root_id = _get_active_tk()
     r_bucket = round(ratio, 3)
-    key = (int(size), int(thickness), r_bucket, int(arcrange), int(arcoffset), track_hex, fill_hex, bg_hex)
-    if key not in _METER_CACHE:
-        pil_img = _render_meter_arc_pil(*key)
-        _METER_CACHE[key] = ImageTk.PhotoImage(pil_img)
-    return _METER_CACHE[key]
+    render_key = (int(size), int(thickness), r_bucket, int(arcrange), int(arcoffset), track_hex, fill_hex, bg_hex)
+    cache_key = (root_id, *render_key)
+    cached = _METER_CACHE.get(cache_key)
+    if cached is not None and _is_photo_valid(cached):
+        _METER_CACHE.move_to_end(cache_key)
+        return cached
+    pil_img = _render_meter_arc_pil(*render_key)
+    photo = ImageTk.PhotoImage(pil_img)
+    _METER_CACHE[cache_key] = photo
+    _METER_CACHE.move_to_end(cache_key)
+    while len(_METER_CACHE) > _METER_CACHE_MAX:
+        _METER_CACHE.popitem(last=False)
+    return photo
 
 
 class ModernMeter(tk.Canvas, ThemedWidgetMixin):
@@ -159,7 +170,7 @@ class ModernMeter(tk.Canvas, ThemedWidgetMixin):
         if interactive:
             self.bind("<ButtonPress-1>", self._on_pointer)
             self.bind("<B1-Motion>", self._on_pointer)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
         self._redraw()
 
     def get(self) -> float:
@@ -349,7 +360,7 @@ class ModernText(ModernFrame):
         self.text.bind("<FocusOut>", self._on_focus_out)
         self.text.bind("<KeyRelease>", lambda e: self._update_line_numbers())
         self.text.bind("<MouseWheel>", lambda e: self.after(10, self._update_line_numbers))
-        self._bg_canvas.bind("<Configure>", lambda e: self._redraw())
+        self._bg_canvas.bind("<Configure>", lambda e: self._schedule_redraw())
 
         if placeholder:
             self._activate_placeholder()
@@ -559,8 +570,8 @@ class ModernAccordion(ModernFrame):
         self._header.bind("<Enter>", lambda e: self._set_hover(True))
         self._header.bind("<Leave>", lambda e: self._set_hover(False))
         self._header.bind("<ButtonRelease-1>", lambda e: self.toggle())
-        self._header.bind("<Configure>", lambda e: self._redraw())
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._header.bind("<Configure>", lambda e: self._schedule_redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
 
         self._redraw()
 
@@ -705,7 +716,7 @@ class ModernTagInput(tk.Canvas, ThemedWidgetMixin):
         self._entry.bind("<comma>", self._on_submit_key)
         self._entry.bind("<BackSpace>", self._on_backspace)
         self.bind("<ButtonRelease-1>", self._on_canvas_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
 
         self._redraw()
 

@@ -8,7 +8,7 @@ from typing import Callable, List, Optional, Sequence
 
 from ..icons import AVAILABLE_ICONS, create_icon_image
 from ..themes import ThemePalette
-from ..utils import create_rounded_rect_image
+from ..utils import CanvasRoundedRect, create_rounded_rect_image, get_cached_font
 from .base import ModernFrame, ModernLabel, ThemedWidgetMixin
 
 
@@ -76,42 +76,81 @@ class ModernCard(tk.Canvas, ThemedWidgetMixin):
         self.body.pack(fill="both", expand=True)
 
         self._win_id = self.create_window(padding, padding, window=self._container, anchor="nw")
+        self._bg_rect = CanvasRoundedRect(self, tag="card_bg")
+        self._last_inner_w: int = -1
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
+        self._redraw_job: Optional[str] = None
 
         self._container.bind("<Configure>", self._on_inner_configure)
+        self.body.bind("<Configure>", self._on_inner_configure)
         self.bind("<Configure>", self._on_canvas_configure)
 
     @property
     def surface_color(self) -> str:
         return getattr(self.palette, self._surface_role, self.palette.surface)
 
-    def _on_inner_configure(self, _e: tk.Event) -> None:
-        req_w = self._container.winfo_reqwidth() + self._padding * 2
+    def _sync_card_height(self) -> None:
         req_h = self._container.winfo_reqheight() + self._padding * 2
-        if self.winfo_reqwidth() != req_w or self.winfo_reqheight() != req_h:
-            super().configure(width=req_w, height=req_h)
+        try:
+            cur_req_h = int(float(self["height"]))
+        except Exception:
+            cur_req_h = self.winfo_reqheight()
+        if cur_req_h != req_h:
+            super().configure(height=req_h)
+
+    def _schedule_redraw(self) -> None:
+        if self._redraw_job is not None:
+            return
+        try:
+            self._redraw_job = self.after_idle(self._flush_redraw)
+        except tk.TclError:
+            self._redraw_job = None
+
+    def _flush_redraw(self) -> None:
+        self._redraw_job = None
+        if not self.winfo_exists():
+            return
+        self._sync_card_height()
         self._redraw()
+
+    def _on_inner_configure(self, _e: tk.Event) -> None:
+        self._sync_card_height()
+        self._schedule_redraw()
 
     def _on_canvas_configure(self, e: tk.Event) -> None:
         inner_w = max(10, e.width - self._padding * 2)
-        inner_h = max(self._container.winfo_reqheight(), e.height - self._padding * 2)
-        self.itemconfigure(self._win_id, width=inner_w, height=inner_h)
-        self._redraw()
+        if inner_w != self._last_inner_w:
+            self._last_inner_w = inner_w
+            self.itemconfigure(self._win_id, width=inner_w)
+        self._schedule_redraw()
 
     def _on_theme_changed(self, _p: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("card_bg")
-
         w = max(self.winfo_width(), self.winfo_reqwidth(), 40)
         h = max(self.winfo_height(), self.winfo_reqheight(), 40)
         r = self._custom_radius if self._custom_radius is not None else p.radius_lg
         surf_bg = getattr(p, self._surface_role, p.surface)
 
-        self._bg_img = create_rounded_rect_image(
+        sig = (w, h, r, surf_bg, p.border, parent_bg, p.border_strong)
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
+        self._bg_rect.draw(
+            0,
+            0,
             w,
             h,
             r,
@@ -121,8 +160,7 @@ class ModernCard(tk.Canvas, ThemedWidgetMixin):
             bg_hex=parent_bg,
             bottom_border_hex=p.border_strong,
         )
-        self.create_image(0, 0, image=self._bg_img, anchor="nw", tags="card_bg")
-        self.tag_lower("card_bg")
+        self._bg_rect.lower()
 
 
 class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
@@ -146,15 +184,19 @@ class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
         self._pill = pill
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size, weight="bold")
-        seg_w = max((self._font.measure(v) + 32 for v in self._values), default=80)
-        self._seg_w = max(76, seg_w)
-        total_w = self._seg_w * len(self._values) + 8
+        self._font = get_cached_font(p.font_family, p.font_size, weight="bold", root=master)
+        explicit_w = kwargs.pop("width", None)
+        seg_w = max((self._font.measure(v) + 24 for v in self._values), default=72)
+        self._seg_w = max(68, seg_w)
+        total_w = int(explicit_w) if explicit_w is not None else (self._seg_w * len(self._values) + 8)
 
         idx = self._values.index(self._selected) if self._selected in self._values else 0
         self._anim_idx = float(idx)
+        self._target_idx = float(idx)
         self._hover_idx: Optional[int] = None
         self._anim_job: Optional[str] = None
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
         super().__init__(
             master,
@@ -166,11 +208,14 @@ class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._track_rect = CanvasRoundedRect(self, tag="seg_track")
+        self._pill_rect = CanvasRoundedRect(self, tag="seg_pill")
+        self._text_ids: List[int] = []
 
         self.bind("<Motion>", self._on_motion)
-        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Leave>", lambda _e=None: self._set_hover(None) if self.winfo_exists() else None)
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda _e=None: self._schedule_redraw())
 
         self._redraw()
 
@@ -187,32 +232,41 @@ class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
             self._command(value)
 
     def _animate_to(self, target: float) -> None:
-        if self._anim_job is not None:
-            try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
-                pass
-            self._anim_job = None
-
-        diff = target - self._anim_idx
-        if abs(diff) <= 0.08:
+        self._target_idx = target
+        mode = self._tm.motion_mode
+        if mode == "none":
+            self._tm.unregister_animation(id(self))
             self._anim_idx = target
             self._redraw()
             return
+        self._tm.register_animation(id(self), self._step_anim, widget=self)
 
-        self._anim_idx += diff * 0.38
+    def _step_anim(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        diff = self._target_idx - self._anim_idx
+        factor = 0.58 if self._tm.motion_mode == "snappy" else 0.38
+        if abs(diff) <= 0.08:
+            self._anim_idx = self._target_idx
+            self._redraw()
+            return False
+        self._anim_idx += diff * factor
         self._redraw()
-        self._anim_job = self.after(14, lambda: self._animate_to(target))
+        return True
 
     def _set_hover(self, idx: Optional[int]) -> None:
         if self._hover_idx != idx:
             self._hover_idx = idx
             self._redraw()
 
+    def _effective_width(self) -> int:
+        actual = self.winfo_width()
+        return actual if actual > 20 else int(float(self["width"]))
+
     def _on_motion(self, e: tk.Event) -> None:
         if not self._values:
             return
-        w = max(self.winfo_width(), int(self["width"]))
+        w = self._effective_width()
         seg_w = (w - 8) / len(self._values)
         idx = int((e.x - 4) // seg_w)
         if 0 <= idx < len(self._values):
@@ -223,27 +277,38 @@ class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
     def _on_click(self, e: tk.Event) -> None:
         if not self._values:
             return
-        w = max(self.winfo_width(), int(self["width"]))
+        w = self._effective_width()
         seg_w = (w - 8) / len(self._values)
         idx = int((e.x - 4) // seg_w)
         if 0 <= idx < len(self._values):
             self.set(self._values[idx], notify=True)
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
-        w = max(self.winfo_width(), int(self["width"]))
+        w = self._effective_width()
         h = max(self.winfo_height(), int(self["height"]))
+        sig = (w, h, parent_bg, p.surface_alt, p.border, p.role_color(self._role), self._selected, self._hover_idx, round(self._anim_idx, 3))
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
         outer_r = h // 2 if self._pill else p.radius_md + 2
         inner_r = (h - 6) // 2 if self._pill else p.radius_md
 
-        self._track_img = create_rounded_rect_image(
+        self._track_rect.draw(
+            0,
+            0,
             w,
             h,
             outer_r,
@@ -252,31 +317,42 @@ class ModernSegmentedButton(tk.Canvas, ThemedWidgetMixin):
             border_width=1,
             bg_hex=parent_bg,
         )
-        self.create_image(0, 0, image=self._track_img, anchor="nw")
 
         if not self._values:
+            self._pill_rect.hide()
             return
 
         seg_w = (w - 6) / len(self._values)
         pill_x = int(3 + self._anim_idx * seg_w)
-        pill_w = int(seg_w)
-        pill_h = h - 6
+        pill_w = max(4, int(seg_w))
+        pill_h = max(4, h - 6)
 
         accent = p.role_color(self._role)
-        self._pill_img = create_rounded_rect_image(
+        self._pill_rect.draw(
+            pill_x,
+            3,
             pill_w,
             pill_h,
             inner_r,
             fill_hex=accent,
             bg_hex=p.surface_alt,
         )
-        self.create_image(pill_x, 3, image=self._pill_img, anchor="nw")
 
+        if len(self._text_ids) != len(self._values):
+            for tid in self._text_ids:
+                self.delete(tid)
+            self._text_ids = [
+                self.create_text(0, 0, text=val, font=self._font, tags="seg_txt")
+                for val in self._values
+            ]
         for i, val in enumerate(self._values):
             cx = int(3 + (i + 0.5) * seg_w)
             is_sel = val == self._selected
             fg = p.role_text(self._role) if is_sel else (p.fg if self._hover_idx == i else p.fg_muted)
-            self.create_text(cx, h // 2, text=val, fill=fg, font=self._font)
+            tid = self._text_ids[i]
+            self.coords(tid, cx, h // 2)
+            self.itemconfigure(tid, text=val, fill=fg)
+        self.tag_raise("seg_txt")
 
 
 class ModernBadge(tk.Canvas, ThemedWidgetMixin):
@@ -308,8 +384,10 @@ class ModernBadge(tk.Canvas, ThemedWidgetMixin):
         self._padx = padx
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 1), weight="bold")
+        self._font = get_cached_font(p.font_family, max(8, p.font_size - 1), weight="bold", root=master)
         w = self._font.measure(text) + padx * 2
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
         super().__init__(
             master,
@@ -320,7 +398,9 @@ class ModernBadge(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
-        self.bind("<Configure>", lambda e: self._redraw())
+        self._bg_rect = CanvasRoundedRect(self, tag="badge_bg")
+        self._text_id = self.create_text(w // 2, height // 2, text=text, font=self._font, tags="badge_txt")
+        self.bind("<Configure>", lambda _e=None: self._schedule_redraw())
         self._redraw()
 
     def set_text(self, text: str, bootstyle: Optional[str] = None) -> None:
@@ -329,17 +409,18 @@ class ModernBadge(tk.Canvas, ThemedWidgetMixin):
             self._role = bootstyle.split("-")[0]
         w = self._font.measure(text) + self._padx * 2
         super().configure(width=w)
+        self._last_draw_sig = None
         self._redraw()
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         r = h // 2 if self._pill else p.radius_sm
@@ -361,7 +442,18 @@ class ModernBadge(tk.Canvas, ThemedWidgetMixin):
             bw = 1
             fg = base
 
-        self._img = create_rounded_rect_image(
+        sig = (w, h, r, fill_col, border_col, bw, fg, parent_bg, self._text)
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
+
+        self._bg_rect.draw(
+            0,
+            0,
             w,
             h,
             r,
@@ -370,8 +462,9 @@ class ModernBadge(tk.Canvas, ThemedWidgetMixin):
             border_width=bw,
             bg_hex=parent_bg,
         )
-        self.create_image(0, 0, image=self._img, anchor="nw")
-        self.create_text(w // 2, h // 2, text=self._text, fill=fg, font=self._font)
+        self.coords(self._text_id, w // 2, h // 2)
+        self.itemconfigure(self._text_id, text=self._text, fill=fg)
+        self.tag_raise(self._text_id)
 
 
 class ModernTooltip:
@@ -498,8 +591,8 @@ class ModernNotebook(ModernFrame):
         super().__init__(master, **kwargs)
 
         p = self.palette
-        self._font = tkfont.Font(family=p.font_family, size=p.font_size, weight="bold")
-        self._font_badge = tkfont.Font(family=p.font_family, size=max(8, p.font_size - 2), weight="bold")
+        self._font = get_cached_font(p.font_family, p.font_size, weight="bold", root=master)
+        self._font_badge = get_cached_font(p.font_family, max(8, p.font_size - 2), weight="bold", root=master)
 
         # Tab bar canvas
         self._tab_bar = tk.Canvas(
@@ -532,10 +625,24 @@ class ModernNotebook(ModernFrame):
         self._close_bounds: List[ Optional[tuple[int, int, int, int]] ] = []
         self._imgs: List[tk.PhotoImage] = []
 
+        self._tab_redraw_job: Optional[str] = None
         self._tab_bar.bind("<Motion>", self._on_motion)
         self._tab_bar.bind("<Leave>", self._on_leave)
         self._tab_bar.bind("<ButtonRelease-1>", self._on_click)
-        self._tab_bar.bind("<Configure>", lambda e: self._redraw_tabs(animate=False))
+        self._tab_bar.bind("<Configure>", lambda e: self._schedule_redraw_tabs())
+
+    def _schedule_redraw_tabs(self) -> None:
+        if self._tab_redraw_job is not None:
+            return
+        try:
+            self._tab_redraw_job = self.after_idle(self._flush_redraw_tabs)
+        except tk.TclError:
+            self._tab_redraw_job = None
+
+    def _flush_redraw_tabs(self) -> None:
+        self._tab_redraw_job = None
+        if self.winfo_exists() and self._tab_bar.winfo_exists():
+            self._redraw_tabs(animate=False)
 
     def _pack_tab_frame(self, frame: tk.Widget) -> None:
         if frame.master is self:
@@ -750,25 +857,31 @@ class ModernNotebook(ModernFrame):
         return self._tabs[self._active_idx]["title"]
 
     def _animate_indicator(self, target_x: float, target_w: float) -> None:
-        if self._anim_job is not None:
-            try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
-                pass
-            self._anim_job = None
-
-        dx = target_x - self._anim_x
-        dw = target_w - self._anim_w
-        if abs(dx) <= 1.5 and abs(dw) <= 1.5:
+        if self._tm.motion_mode == "none":
+            self._tm.unregister_animation(id(self))
             self._anim_x = target_x
             self._anim_w = target_w
             self._redraw_tabs(animate=False)
             return
+        self._target_anim_x = target_x
+        self._target_anim_w = target_w
+        self._tm.register_animation(id(self), self._step_indicator, widget=self)
 
-        self._anim_x += dx * 0.42
-        self._anim_w += dw * 0.42
+    def _step_indicator(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        dx = self._target_anim_x - self._anim_x
+        dw = self._target_anim_w - self._anim_w
+        factor = 0.60 if self._tm.motion_mode == "snappy" else 0.42
+        if abs(dx) <= 1.5 and abs(dw) <= 1.5:
+            self._anim_x = self._target_anim_x
+            self._anim_w = self._target_anim_w
+            self._redraw_tabs(animate=False)
+            return False
+        self._anim_x += dx * factor
+        self._anim_w += dw * factor
         self._redraw_tabs(animate=True)
-        self._anim_job = self.after(14, lambda: self._animate_indicator(target_x, target_w))
+        return True
 
     def _compute_tab_layout(self) -> None:
         self._tab_bounds.clear()

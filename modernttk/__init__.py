@@ -10,12 +10,22 @@ from __future__ import annotations
 import tkinter as tk
 from typing import Optional
 
-from .icons import AVAILABLE_ICONS, create_icon_image, icon
+from .icons import (
+    AVAILABLE_ICONS,
+    ICON_CATEGORIES,
+    create_icon_image,
+    icon,
+    icon_category,
+    icon_label,
+    list_icons,
+)
 from .style import (
     ThemeManager,
     auto_theme_tree,
     detect_system_theme,
+    get_motion_mode,
     get_theme,
+    set_motion_mode,
     set_theme,
     toggle_theme,
     use_dark_theme,
@@ -200,10 +210,16 @@ __all__ = [
     "BUILTIN_THEMES",
     "SEMANTIC_ROLES",
     "AVAILABLE_ICONS",
+    "ICON_CATEGORIES",
     "icon",
     "create_icon_image",
+    "icon_category",
+    "icon_label",
+    "list_icons",
     "set_theme",
     "get_theme",
+    "set_motion_mode",
+    "get_motion_mode",
     "toggle_theme",
     "use_dark_theme",
     "use_light_theme",

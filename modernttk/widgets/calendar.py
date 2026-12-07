@@ -65,7 +65,7 @@ class ModernCalendar(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", lambda e: self._set_hover(None))
         self.bind("<ButtonRelease-1>", self._on_click)
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
 
         self._redraw()
 
@@ -456,7 +456,7 @@ class ModernDatePicker(tk.Canvas, ThemedWidgetMixin):
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
         self.bind("<ButtonRelease-1>", lambda e: self._toggle_popup())
-        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Configure>", lambda e: self._schedule_redraw())
 
         self._redraw()
 

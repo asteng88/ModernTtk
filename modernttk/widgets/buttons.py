@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 from ..icons import AVAILABLE_ICONS, create_icon_image
 from ..themes import ThemePalette
-from ..utils import blend_colors, create_rounded_rect_image
+from ..utils import blend_colors, create_rounded_rect_image, get_cached_font
 from .base import ThemedWidgetMixin
 
 
@@ -99,12 +99,12 @@ class ModernButton(tk.Canvas, ThemedWidgetMixin):
                 tk._default_root = curr
 
         p = self.palette
-        self._font = tkfont.Font(
-            root=master,
-            family=p.font_family,
-            size=p.font_size,
-            weight="bold" if variant == "filled" and self._role == "primary" else "normal",
-        )
+        self._font_weight = "bold" if variant == "filled" and self._role == "primary" else "normal"
+        self._font = get_cached_font(p.font_family, p.font_size, weight=self._font_weight, root=master)
+        self._font_underline = get_cached_font(p.font_family, p.font_size, weight=self._font_weight, underline=True, root=master)
+        self._hover_target = 0.0
+        self._last_parent_bg: Optional[str] = None
+        self._last_draw_sig: Optional[tuple] = None
 
         self._raw_width: Optional[int] = int(width) if width is not None else None
         calc_w = self._compute_width(self._raw_width)
@@ -122,16 +122,21 @@ class ModernButton(tk.Canvas, ThemedWidgetMixin):
             **kwargs,
         )
         self._init_themed()
+        self._bg_item_id = self.create_image(0, 0, anchor="nw", tags="btn_bg")
+        self._icon_item_id: Optional[int] = None
+        self._text_item_id: Optional[int] = None
+        self._cached_text_key: Optional[str] = None
+        self._cached_text_w: int = 0
 
         self.bind("<Configure>", self._on_configure)
         self.bind("<Enter>", self._on_enter)
         self.bind("<Leave>", self._on_leave)
         self.bind("<ButtonPress-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
-        self.bind("<Key-Return>", lambda e: self.invoke())
-        self.bind("<Key-space>", lambda e: self.invoke())
-        self.bind("<FocusIn>", lambda e: self._redraw())
-        self.bind("<FocusOut>", lambda e: self._redraw())
+        self.bind("<Key-Return>", lambda _e=None: self.invoke())
+        self.bind("<Key-space>", lambda _e=None: self.invoke())
+        self.bind("<FocusIn>", lambda _e=None: self._redraw() if self.winfo_exists() else None)
+        self.bind("<FocusOut>", lambda _e=None: self._redraw() if self.winfo_exists() else None)
 
         self._redraw()
 
@@ -269,38 +274,72 @@ class ModernButton(tk.Canvas, ThemedWidgetMixin):
             self.invoke()
 
     def _animate_hover(self, target: float) -> None:
-        if self._anim_job is not None:
-            try:
-                self.after_cancel(self._anim_job)
-            except tk.TclError:
-                pass
-            self._anim_job = None
-
-        step = 0.25 if target > self._hover_t else -0.25
-        if abs(target - self._hover_t) <= 0.26:
+        self._hover_target = target
+        mode = self._tm.motion_mode
+        if mode == "none":
+            self._tm.unregister_animation(id(self))
             self._hover_t = target
             self._redraw()
             return
+        self._tm.register_animation(id(self), self._step_hover_anim, widget=self)
 
-        self._hover_t = max(0.0, min(1.0, self._hover_t + step))
+    def _step_hover_anim(self) -> bool:
+        if not self.winfo_exists():
+            return False
+        target = self._hover_target
+        step_mag = 0.5 if self._tm.motion_mode == "snappy" else 0.25
+        step = step_mag if target > self._hover_t else -step_mag
+        if abs(target - self._hover_t) <= step_mag + 0.01:
+            self._hover_t = target
+            self._redraw()
+            return False
+        self._hover_t = round(max(0.0, min(1.0, self._hover_t + step)), 2)
         self._redraw()
-        self._anim_job = self.after(14, lambda: self._animate_hover(target))
+        return True
 
-    def _on_configure(self, _event: tk.Event) -> None:
-        self._redraw()
+    def _on_configure(self, event: tk.Event) -> None:
+        sz = (event.width, event.height)
+        if sz != getattr(self, "_last_cfg_size", None):
+            self._last_cfg_size = sz
+            self._schedule_redraw()
 
     def _on_theme_changed(self, _palette: ThemePalette) -> None:
+        self._last_draw_sig = None
         self._redraw()
 
     def _redraw(self) -> None:
+        if not self.winfo_exists():
+            return
         p = self.palette
         parent_bg = self._resolve_parent_bg()
-        super().configure(bg=parent_bg)
-        self.delete("all")
-
         w = max(self.winfo_width(), int(self["width"]))
         h = max(self.winfo_height(), int(self["height"]))
         r = h // 2 if self._pill else (self._custom_radius if self._custom_radius is not None else p.radius_md)
+
+        # Quantize hover_t to 0.25 increments for 100% corner/color cache hits
+        ht = round(self._hover_t * 4.0) / 4.0
+        sig = (
+            w,
+            h,
+            r,
+            parent_bg,
+            p.name,
+            self._role,
+            self._variant,
+            self._state,
+            self._is_hovered,
+            self._is_pressed,
+            ht,
+            self._text,
+            self._icon,
+        )
+        if sig == self._last_draw_sig:
+            return
+        self._last_draw_sig = sig
+
+        if parent_bg != self._last_parent_bg:
+            self._last_parent_bg = parent_bg
+            super().configure(bg=parent_bg)
 
         base_color = p.role_color(self._role)
         hover_color = p.role_hover(self._role)
@@ -317,43 +356,42 @@ class ModernButton(tk.Canvas, ThemedWidgetMixin):
             border_w = 1
         elif self._variant == "filled":
             if self._role in ("secondary", "light") and p.mode == "light":
-                # Windows 11 style elevated neutral button
                 base_fill = p.surface if self._role == "light" else p.surface_alt
                 hov_fill = p.surface_hover
                 act_fill = p.surface_active
-                fill_hex = act_fill if self._is_pressed else blend_colors(base_fill, hov_fill, self._hover_t)
+                fill_hex = act_fill if self._is_pressed else blend_colors(base_fill, hov_fill, ht)
                 text_hex = p.fg
                 border_hex = p.border
                 bottom_border_hex = p.border_strong
                 border_w = 1
             else:
-                fill_hex = active_color if self._is_pressed else blend_colors(base_color, hover_color, self._hover_t)
+                fill_hex = active_color if self._is_pressed else blend_colors(base_color, hover_color, ht)
                 text_hex = p.role_text(self._role)
                 border_hex = blend_colors(fill_hex, "#ffffff" if p.mode == "dark" else "#000000", 0.12)
                 bottom_border_hex = blend_colors(fill_hex, "#000000", 0.24)
                 border_w = 1
         elif self._variant == "outline":
             subtle_bg = p.role_subtle_bg(self._role)
-            fill_hex = active_color if self._is_pressed else blend_colors(parent_bg, subtle_bg, self._hover_t)
+            fill_hex = active_color if self._is_pressed else blend_colors(parent_bg, subtle_bg, ht)
             text_hex = p.role_text(self._role) if self._is_pressed else base_color
             border_hex = base_color
             border_w = 1
         elif self._variant == "subtle":
             subtle_bg = p.role_subtle_bg(self._role)
             hov_bg = blend_colors(subtle_bg, base_color, 0.18)
-            fill_hex = blend_colors(subtle_bg, hov_bg, self._hover_t)
+            fill_hex = blend_colors(subtle_bg, hov_bg, ht)
             text_hex = base_color
             border_w = 0
         elif self._variant in ("ghost", "link"):
             subtle_bg = p.role_subtle_bg(self._role)
-            fill_hex = blend_colors(parent_bg, subtle_bg, self._hover_t) if self._variant == "ghost" else parent_bg
+            fill_hex = blend_colors(parent_bg, subtle_bg, ht) if self._variant == "ghost" else parent_bg
             text_hex = hover_color if self._is_hovered else base_color
             border_w = 0
         else:
             fill_hex = base_color
             text_hex = p.role_text(self._role)
 
-        if self._variant != "link" or self._hover_t > 0:
+        if self._variant != "link" or ht > 0:
             self._img = create_rounded_rect_image(
                 w,
                 h,
@@ -364,36 +402,69 @@ class ModernButton(tk.Canvas, ThemedWidgetMixin):
                 bg_hex=parent_bg,
                 bottom_border_hex=bottom_border_hex,
             )
-            self.create_image(0, 0, image=self._img, anchor="nw")
+            self.itemconfigure(self._bg_item_id, image=self._img, state="normal")
+        else:
+            self.itemconfigure(self._bg_item_id, state="hidden")
 
         y_offset = 1 if self._is_pressed else 0
-        self._font.configure(
-            underline=1 if (self._variant == "link" and self._is_hovered) else 0
-        )
+        use_font = self._font_underline if (self._variant == "link" and self._is_hovered) else self._font
+        created_fg = False
+
         if self._is_vector_icon():
             icon_sz = 17 if not self._text else 15
             self._vec_icon_img = create_icon_image(self._icon, size=icon_sz, color=text_hex)
             if self._text:
-                tw = self._font.measure(self._text)
-                total_w = icon_sz + 7 + tw
+                if self._cached_text_key != self._text:
+                    self._cached_text_key = self._text
+                    self._cached_text_w = self._font.measure(self._text)
+                total_w = icon_sz + 7 + self._cached_text_w
                 start_x = (w - total_w) // 2
-                self.create_image(start_x, h // 2 + y_offset, image=self._vec_icon_img, anchor="w")
-                self.create_text(
-                    start_x + icon_sz + 7,
-                    h // 2 + y_offset,
-                    text=self._text,
-                    fill=text_hex,
-                    font=self._font,
-                    anchor="w",
-                )
+                if self._icon_item_id is None:
+                    self._icon_item_id = self.create_image(start_x, h // 2 + y_offset, image=self._vec_icon_img, anchor="w", tags="btn_fg")
+                    created_fg = True
+                else:
+                    self.coords(self._icon_item_id, start_x, h // 2 + y_offset)
+                    self.itemconfigure(self._icon_item_id, image=self._vec_icon_img, anchor="w", state="normal")
+                if self._text_item_id is None:
+                    self._text_item_id = self.create_text(
+                        start_x + icon_sz + 7,
+                        h // 2 + y_offset,
+                        text=self._text,
+                        fill=text_hex,
+                        font=use_font,
+                        anchor="w",
+                        tags="btn_fg",
+                    )
+                    created_fg = True
+                else:
+                    self.coords(self._text_item_id, start_x + icon_sz + 7, h // 2 + y_offset)
+                    self.itemconfigure(self._text_item_id, text=self._text, fill=text_hex, font=use_font, anchor="w", state="normal")
             else:
-                self.create_image(w // 2, h // 2 + y_offset, image=self._vec_icon_img, anchor="center")
+                if self._icon_item_id is None:
+                    self._icon_item_id = self.create_image(w // 2, h // 2 + y_offset, image=self._vec_icon_img, anchor="center", tags="btn_fg")
+                    created_fg = True
+                else:
+                    self.coords(self._icon_item_id, w // 2, h // 2 + y_offset)
+                    self.itemconfigure(self._icon_item_id, image=self._vec_icon_img, anchor="center", state="normal")
+                if self._text_item_id is not None:
+                    self.itemconfigure(self._text_item_id, state="hidden")
         else:
-            self.create_text(
-                w // 2,
-                h // 2 + y_offset,
-                text=self._display_text(),
-                fill=text_hex,
-                font=self._font,
-                anchor="center",
-            )
+            if self._icon_item_id is not None:
+                self.itemconfigure(self._icon_item_id, state="hidden")
+            disp = self._display_text()
+            if self._text_item_id is None:
+                self._text_item_id = self.create_text(
+                    w // 2,
+                    h // 2 + y_offset,
+                    text=disp,
+                    fill=text_hex,
+                    font=use_font,
+                    anchor="center",
+                    tags="btn_fg",
+                )
+                created_fg = True
+            else:
+                self.coords(self._text_item_id, w // 2, h // 2 + y_offset)
+                self.itemconfigure(self._text_item_id, text=disp, fill=text_hex, font=use_font, anchor="center", state="normal")
+        if created_fg:
+            self.tag_raise("btn_fg")
