@@ -829,15 +829,22 @@ class ModernCombobox(tk.Canvas, ThemedWidgetMixin):
         def _on_wheel(e: tk.Event) -> None:
             if total_content_h <= pop_h:
                 return
-            delta = -1 if e.delta > 0 else 1
+            num = getattr(e, "num", None)
+            if num == 4:
+                delta = -1
+            elif num == 5:
+                delta = 1
+            else:
+                delta = -1 if e.delta > 0 else 1
             max_sy = max(0, total_content_h - pop_h)
             state["scroll_y"] = max(0, min(max_sy, state["scroll_y"] + delta * item_h))
             _render_popup()
 
         canvas.bind("<Motion>", _on_motion)
         canvas.bind("<ButtonRelease-1>", _on_click)
-        canvas.bind("<MouseWheel>", _on_wheel)
-        pop.bind("<MouseWheel>", _on_wheel)
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            canvas.bind(seq, _on_wheel)
+            pop.bind(seq, _on_wheel)
         _render_popup()
 
         pop.geometry(f"{w}x{pop_h}+{x}+{y}")

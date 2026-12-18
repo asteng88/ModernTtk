@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from collections import OrderedDict
@@ -325,7 +326,8 @@ class ModernText(ModernFrame):
         self.pack_propagate(False)
 
         p = self.palette
-        fam = "Consolas" if monospace else p.font_family
+        mono_default = "Consolas" if sys.platform == "win32" else ("Menlo" if sys.platform == "darwin" else "DejaVu Sans Mono")
+        fam = mono_default if monospace else p.font_family
         self._font = tkfont.Font(family=fam, size=p.font_size)
 
         self._bg_canvas = tk.Canvas(self, bd=0, highlightthickness=0)
@@ -360,6 +362,8 @@ class ModernText(ModernFrame):
         self.text.bind("<FocusOut>", self._on_focus_out)
         self.text.bind("<KeyRelease>", lambda e: self._update_line_numbers())
         self.text.bind("<MouseWheel>", lambda e: self.after(10, self._update_line_numbers))
+        self.text.bind("<Button-4>", lambda e: self.after(10, self._update_line_numbers))
+        self.text.bind("<Button-5>", lambda e: self.after(10, self._update_line_numbers))
         self._bg_canvas.bind("<Configure>", lambda e: self._schedule_redraw())
 
         if placeholder:

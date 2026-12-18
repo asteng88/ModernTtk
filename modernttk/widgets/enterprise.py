@@ -268,19 +268,32 @@ class ModernScrollableFrame(ModernFrame):
 
     def _bind_wheel(self, _e: tk.Event) -> None:
         self.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.bind_all("<Button-4>", self._on_mousewheel)
+        self.bind_all("<Button-5>", self._on_mousewheel)
 
     def _unbind_wheel(self, _e: tk.Event) -> None:
-        try:
-            self.unbind_all("<MouseWheel>")
-        except tk.TclError:
-            pass
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.unbind_all(seq)
+            except tk.TclError:
+                pass
 
     def _on_mousewheel(self, e: tk.Event) -> None:
         if not self._canvas.winfo_exists():
             return
         bbox = self._canvas.bbox("all")
         if bbox and (bbox[3] - bbox[1] > self._canvas.winfo_height()):
-            self._canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+            num = getattr(e, "num", None)
+            if num == 4:
+                step = -3
+            elif num == 5:
+                step = 3
+            else:
+                step = int(-1 * (e.delta / 120)) if e.delta else 0
+                if step == 0 and e.delta:
+                    step = -1 if e.delta > 0 else 1
+            if step:
+                self._canvas.yview_scroll(step, "units")
 
     def _on_theme_changed(self, palette: ThemePalette) -> None:
         super()._on_theme_changed(palette)
