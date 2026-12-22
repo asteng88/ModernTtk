@@ -19,6 +19,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from PIL import Image, ImageDraw, ImageTk
 
+from ..icons import AVAILABLE_ICONS, create_icon_image
 from ..style import ThemeManager
 from ..themes import ThemePalette
 from ..utils import blend_colors, create_rounded_rect_image, hex_to_rgb
@@ -138,16 +139,21 @@ class ModernMetricCard(tk.Canvas, ThemedWidgetMixin):
             anchor="w",
         )
 
-        # Optional top-right icon
+        # Optional top-right icon (vector icon from AVAILABLE_ICONS, or literal glyph fallback)
+        self._icon_img = None
         if self._icon:
-            self.create_text(
-                w - 16,
-                24,
-                text=self._icon,
-                fill=accent,
-                font=self._font_title,
-                anchor="e",
-            )
+            if self._icon.lower().strip() in AVAILABLE_ICONS:
+                self._icon_img = create_icon_image(self._icon, size=18, color=accent)
+                self.create_image(w - 16, 24, image=self._icon_img, anchor="e")
+            else:
+                self.create_text(
+                    w - 16,
+                    24,
+                    text=self._icon,
+                    fill=accent,
+                    font=self._font_title,
+                    anchor="e",
+                )
 
         # Large value
         self.create_text(
